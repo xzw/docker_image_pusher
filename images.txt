@@ -62,4 +62,6 @@
 #kokuwaio/buildctl:latest
 #bitnami/redis-sentinel:latest
 #bitnami/kubectl:latest
-dockette/cadvisor:latest
+#dockette/cadvisor:latest
+astral/uv:latest
+python:3.13-slim-bookworm
