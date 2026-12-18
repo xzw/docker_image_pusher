@@ -66,5 +66,5 @@
 #astral/uv:latest
 #python:3.13-slim-bookworm
 #agentmemory/memory-core:latest
-agentmemory/memory-hub:latest
-#agentmemory/memory-proxy:latest
+#agentmemory/memory-hub:latest
+agentmemory/memory-proxy:latest
