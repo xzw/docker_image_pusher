@@ -1,33 +1,99 @@
+name: Docker
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+env:
+  ALIYUN_REGISTRY: "${{ secrets.ALIYUN_REGISTRY }}"
+  ALIYUN_NAME_SPACE: "${{ secrets.ALIYUN_NAME_SPACE }}"
+  ALIYUN_REGISTRY_USER: "${{ secrets.ALIYUN_REGISTRY_USER }}"
+  ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
+  AUTHFILE: /tmp/auth.json
+
 jobs:
   sync:
+    name: Sync
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout Code
+        uses: actions/checkout@v4
 
       - name: Login registries
         run: |
-          skopeo login --authfile /tmp/auth.json -u "$ALIYUN_REGISTRY_USER" -p "$ALIYUN_REGISTRY_PASSWORD" "$ALIYUN_REGISTRY"
-          # 可选：Docker Hub 登录，避免匿名 100 次/6h 限流，失败报 toomanyrequests
-          # skopeo login --authfile /tmp/auth.json -u "$DOCKERHUB_USER" -p "$DOCKERHUB_PASSWORD" docker.io
-
-      - name: Sync images
-        run: |
-          # 重名/命名空间判定那段 shell 原样保留，循环里把 pull/tag/push 换成：
-          platform=$(echo "$line" | awk -F'--platform[ =]' '{if (NF>1) print $2}' | awk '{print $1}')
-          image=$(echo "$line" | awk '{print $NF}')
-          # ... 原样计算 platform_prefix / name_space_prefix / new_image ...
-
-          if [ -z "$platform" ]; then
-            # 与原 docker pull 默认行为一致：只取 linux/amd64 单架构
-            skopeo copy --authfile /tmp/auth.json \
-              --override-os linux --override-arch amd64 \
-              "docker://$image" "docker://$new_image"
-          else
-            # 例如 linux/arm64/v8 -> os=linux arch=arm64 variant=v8；两段则 variant 留空
-            IFS='/' read -r p_os p_arch p_variant <<< "$platform"
-            variant_args=()
-            [ -n "$p_variant" ] && variant_args=(--override-variant "$p_variant")
-            skopeo copy --authfile /tmp/auth.json \
-              --override-os "$p_os" --override-arch "$p_arch" "${variant_args[@]}" \
-              "docker://$image" "docker://$new_image"
+          skopeo login --authfile "$AUTHFILE" -u "$ALIYUN_REGISTRY_USER" -p "$ALIYUN_REGISTRY_PASSWORD" "$ALIYUN_REGISTRY"
+          if [ -n "${DOCKERHUB_USER:-}" ]; then
+            skopeo login --authfile "$AUTHFILE" -u "$DOCKERHUB_USER" -p "$DOCKERHUB_PASSWORD" docker.io
           fi
+        env:
+          DOCKERHUB_USER: "${{ secrets.DOCKERHUB_USER }}"
+          DOCKERHUB_PASSWORD: "${{ secrets.DOCKERHUB_PASSWORD }}"
+
+      - name: Sync images to Aliyun
+        run: |
+          set -euo pipefail
+          test -f images.txt || { echo "images.txt 不在 $(pwd)"; ls -la; exit 1; }
+
+          # 数据预处理，判断镜像是否重名（原逻辑）
+          declare -A duplicate_images
+          declare -A temp_map
+          while IFS= read -r line || [ -n "$line" ]; do
+              [[ -z "$line" ]] && continue
+              if echo "$line" | grep -q '^[[:space:]]*#'; then continue; fi
+              image=$(echo "$line" | awk '{print $NF}')
+              image="${image%%@*}"
+              image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
+              name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
+              name_space="${name_space}_"
+              image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
+              if [[ -n "${temp_map[$image_name]:-}" ]]; then
+                   if [[ "${temp_map[$image_name]}" != "$name_space" ]]; then
+                      duplicate_images[$image_name]="true"
+                   fi
+              else
+                  temp_map[$image_name]="$name_space"
+              fi
+          done < images.txt
+
+          while IFS= read -r line || [ -n "$line" ]; do
+              [[ -z "$line" ]] && continue
+              if echo "$line" | grep -q '^[[:space:]]*#'; then continue; fi
+
+              platform=$(echo "$line" | awk -F'--platform[ =]' '{if (NF>1) print $2}' | awk '{print $1}')
+              image=$(echo "$line" | awk '{print $NF}')
+
+              image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
+              name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
+              image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
+
+              if [ -z "$platform" ]; then
+                  platform_prefix=""
+              else
+                  platform_prefix="${platform//\//_}_"
+              fi
+
+              name_space_prefix=""
+              if [[ -n "${duplicate_images[$image_name]:-}" && -n "$name_space" ]]; then
+                  name_space_prefix="${name_space}_"
+              fi
+
+              image_name_tag="${image_name_tag%%@*}"
+              new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/$platform_prefix$name_space_prefix$image_name_tag"
+              echo "skopeo copy $image -> $new_image"
+
+              if [ -z "$platform" ]; then
+                  skopeo copy --authfile "$AUTHFILE" \
+                    --override-os linux --override-arch amd64 \
+                    "docker://$image" "docker://$new_image"
+              else
+                  IFS='/' read -r p_os p_arch p_variant <<< "$platform"
+                  extra=()
+                  [ -n "${p_variant:-}" ] && extra+=(--override-variant "$p_variant")
+                  skopeo copy --authfile "$AUTHFILE" \
+                    --override-os "$p_os" --override-arch "$p_arch" "${extra[@]}" \
+                    "docker://$image" "docker://$new_image"
+              fi
+          done < images.txt
+
+          rm -f "$AUTHFILE"
